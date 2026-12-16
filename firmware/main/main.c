@@ -189,10 +189,6 @@ static void sample_task(void *arg)
     setup_pins(&cfg);
 
     probe_state state[CANARY_MAX_PROBES] = {0};
-    bool first[CANARY_MAX_PROBES];
-    for (int i = 0; i < CANARY_MAX_PROBES; i++) {
-        first[i] = true;
-    }
 
     for (;;) {
         TickType_t start = xTaskGetTickCount();
@@ -238,10 +234,11 @@ static void sample_task(void *arg)
                 if (rssi && n > 0 && (size_t)n < sizeof body) {
                     n += snprintf(body + n, sizeof body - (size_t)n, " rssi=%d", rssi);
                 }
-                if (first[i] && n > 0 && (size_t)n < sizeof body) {
+                // Until one arrives: after a power cut the router may need longer
+                // than an interval, and newer heartbeats replace the first one.
+                if (!outbox[i].delivered && n > 0 && (size_t)n < sizeof body) {
                     snprintf(body + n, sizeof body - (size_t)n, " boot=%s", app.reset_reason);
                 }
-                first[i] = false;
                 outbox_put(&outbox[i], act.sig, body, now);
             }
             xSemaphoreGive(app.lock);

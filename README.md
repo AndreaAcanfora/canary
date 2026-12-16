@@ -26,7 +26,7 @@ A sensor that sends alerts cannot send one when it has no power, no Wi-Fi or a c
 | `temp` | DS18B20 probe, ≈ $1.50 | the temperature leaves `min`…`max` for longer than `delay` |
 | `contact` | leak sensor, float switch, door contact | the input is active for longer than `delay` |
 
-Up to four probes per board, each with its own check URL. Problems and recoveries are sent at once. Otherwise canary sends one heartbeat per `interval`. A signal that cannot be delivered is retried, at least once a minute, until the server answers or a newer one replaces it. After a reboot the first heartbeat carries the reason, `boot=power-on`, `boot=brownout`, `boot=watchdog` or `boot=crash`, so the server's log tells a power cut from a firmware bug.
+Up to four probes per board, each with its own check URL. Problems and recoveries are sent at once. Otherwise canary sends one heartbeat per `interval`. A signal that cannot be delivered is retried, at least once a minute, until the server answers or a newer one replaces it. After a reboot the first heartbeat that reaches the server carries the reason, `boot=power-on`, `boot=brownout`, `boot=watchdog` or `boot=crash`, so the server's log tells a power cut from a firmware bug.
 
 ## Servers
 

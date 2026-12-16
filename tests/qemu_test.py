@@ -9,6 +9,7 @@ usage: qemu_test.py FLASH_IMAGE   (needs qemu-system-riscv32 and ohp on PATH)
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -49,6 +50,17 @@ class Serial:
                 return i
             time.sleep(0.1)
         raise AssertionError(f"timeout waiting for {needle!r} on the serial port")
+
+    def wait_for_matches(self, pattern, count, timeout):
+        """Waits until the first group of pattern has taken count different values."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self.lock:
+                found = set(re.findall(pattern, bytes(self.buf)))
+            if len(found) >= count:
+                return found
+            time.sleep(0.1)
+        raise AssertionError(f"timeout waiting for {count} matches of {pattern!r} on the serial port")
 
     def size(self):
         with self.lock:
@@ -104,6 +116,16 @@ def checks():
         return {c["slug"]: c for c in json.load(r)}
 
 
+def wait_server(timeout):
+    deadline = time.time() + timeout
+    while True:
+        try:
+            return checks()
+        except OSError:
+            assert time.time() < deadline, "ohp serve did not start"
+            time.sleep(0.2)
+
+
 def wait_signal(slug, signal, body, timeout):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -128,7 +150,7 @@ def http(path, data=None, headers=None):
 
 def main():
     image = sys.argv[1]
-    ohp = subprocess.Popen(["ohp", "serve", "-addr", f"127.0.0.1:{OHP_PORT}", "-key", KEY])
+    ohp = None
     qemu = subprocess.Popen(
         [
             # Not -nographic: it multiplexes the QEMU monitor on stdio and eats
@@ -147,6 +169,13 @@ def main():
         serial.wait_for(b"I (", 10)
         serial.wait_for(b"address 10.0.2.15", 120)
 
+        # The server is still down, like a router that boots slower than the
+        # board. Newer heartbeats replace the first one, and the boot reason
+        # must reach the server all the same.
+        serial.wait_for_matches(rb"probe1 success \S+ -> 0 \(alive uptime_s=(\d+)", 2, 180)
+        print("\nok: heartbeats queued while the server is down", flush=True)
+        ohp = subprocess.Popen(["ohp", "serve", "-addr", f"127.0.0.1:{OHP_PORT}", "-key", KEY])
+        wait_server(30)
         wait_signal("qemu-alive", "success", "boot=power-on", 120)
         wait_signal("qemu-contact", "success", "contact=idle", 60)
 
@@ -207,7 +236,8 @@ def main():
         print("\nqemu: all checks passed", flush=True)
     finally:
         qemu.kill()
-        ohp.kill()
+        if ohp:
+            ohp.kill()
 
 
 if __name__ == "__main__":
