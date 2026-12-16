@@ -12,11 +12,15 @@ KEY=e2etestkey0123456789abcdef012345
 work=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$work"' EXIT
 
-"$OHP" serve -addr "127.0.0.1:$PORT" -key "$KEY" 2>"$work/ohp.log" &
-for _ in $(seq 50); do
-  curl -fs "http://127.0.0.1:$PORT/.well-known/ohp" >/dev/null && break
-  sleep 0.1
-done
+start_server() {
+  "$OHP" serve -addr "127.0.0.1:$PORT" -key "$KEY" 2>>"$work/ohp.log" &
+  server=$!
+  for _ in $(seq 50); do
+    curl -fs "http://127.0.0.1:$PORT/.well-known/ohp" >/dev/null && break
+    sleep 0.1
+  done
+}
+start_server
 
 base="http://127.0.0.1:$PORT/ping/$KEY"
 echo -18000 >"$work/freezer"   # millidegrees, like /sys/bus/w1/devices/28-*/temperature
@@ -30,6 +34,7 @@ probe2.url=$base/freezer?create=1
 probe2.source=$work/freezer
 probe2.scale=0.001
 probe2.max=-15
+probe2.interval=3600
 probe3.type=contact
 probe3.url=$base/leak?create=1
 probe3.source=$work/leak
@@ -78,5 +83,17 @@ echo 0 >"$work/leak"
 expect leak success "contact=idle"
 rm "$work/leak"
 expect leak fail 'problem="sensor error"'
+
+# The freezer warms up while the server is down: the alarm stays queued and
+# arrives once the server is back. The next heartbeat is an hour away.
+kill "$server"
+wait "$server" 2>/dev/null || true
+echo -11000 >"$work/freezer"
+for _ in $(seq 60); do
+  grep -q 'probe2 fail .*temp_c=-11.00.*will retry' "$work/canary.log" && break
+  sleep 0.2
+done
+start_server
+expect freezer fail 'temp_c=-11.00 problem="above max"'
 
 echo "e2e: all checks passed"

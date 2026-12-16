@@ -12,6 +12,7 @@
 
 #include "canary/config.h"
 #include "canary/ohp.h"
+#include "canary/outbox.h"
 #include "canary/probe.h"
 #include "linux.h"
 
@@ -84,6 +85,21 @@ static probe_reading read_probe(const probe_cfg *p)
     }
     free(text);
     return r;
+}
+
+// Makes one attempt to deliver the pending signal of a probe.
+static void deliver(const ohp_transport *t, int number, const probe_cfg *p, outbox_slot *slot, bool verbose)
+{
+    const outbox_slot sent = *slot;
+    int retry_after;
+    int status = ohp_send(t, p->url, sent.sig, 0, NULL, sent.body, &retry_after);
+    outbox_result(slot, &sent, status, retry_after, p->interval_s, now_s());
+    if (verbose || ohp_classify(status) != OHP_DONE) {
+        char red[96];
+        ohp_redact(red, sizeof red, p->url);
+        fprintf(stderr, "canary: probe%d %s %s -> %d (%s)%s\n", number, sent.sig == OHP_FAIL ? "fail" : "success", red,
+                status, sent.body, slot->pending ? ", will retry" : "");
+    }
 }
 
 static void usage(void)
@@ -160,32 +176,31 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_signal);
 
     probe_state state[CANARY_MAX_PROBES] = {0};
+    outbox_slot outbox[CANARY_MAX_PROBES] = {0};
     uint32_t start = now_s();
     fprintf(stderr, "canary %s: %d probe%s, config %s\n", CANARY_VERSION, active, active == 1 ? "" : "s", path);
 
     while (!stop) {
-        uint32_t now = now_s();
         for (int i = 0; i < CANARY_MAX_PROBES && !stop; i++) {
             const probe_cfg *p = &cfg.probes[i];
             if (p->type == PROBE_NONE) {
                 continue;
             }
+            uint32_t now = now_s(); // an attempt for another probe may have taken seconds
             probe_action act;
             probe_step(p, &state[i], read_probe(p), now, &act);
-            if (!act.send) {
-                continue;
+            if (act.send) {
+                char body[OUTBOX_BODY_MAX];
+                snprintf(body, sizeof body, "%s uptime_s=%lu", act.body, (unsigned long)(now - start));
+                outbox_put(&outbox[i], act.sig, body, now);
             }
-            char body[PROBE_BODY_MAX + 64];
-            snprintf(body, sizeof body, "%s uptime_s=%lu", act.body, (unsigned long)(now - start));
-            int status = ohp_send(&t, p->url, act.sig, 0, NULL, body);
-            if (verbose || ohp_classify(status) != OHP_DONE) {
-                char red[96];
-                ohp_redact(red, sizeof red, p->url);
-                fprintf(stderr, "canary: probe%d %s %s -> %d (%s)\n", i + 1, act.sig == OHP_FAIL ? "fail" : "success",
-                        red, status, act.body);
+            if (outbox_due(&outbox[i], now)) {
+                deliver(&t, i + 1, p, &outbox[i], verbose);
             }
         }
-        sleep(1);
+        if (!stop) {
+            sleep(1);
+        }
     }
     return 0;
 }

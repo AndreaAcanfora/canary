@@ -8,6 +8,7 @@
 #include "canary/form.h"
 #include "canary/improv.h"
 #include "canary/ohp.h"
+#include "canary/outbox.h"
 #include "canary/probe.h"
 
 static int failures, checks;
@@ -408,10 +409,8 @@ static void test_improv_build(void)
 }
 
 typedef struct {
-    int statuses[8];
+    int status;
     int calls;
-    uint32_t slept[8];
-    int sleeps;
     char last_url[320];
     char last_body[64];
 } fake_net;
@@ -421,38 +420,102 @@ static int fake_post(void *ctx, const char *url, const char *body, int *retry_af
     fake_net *f = ctx;
     snprintf(f->last_url, sizeof f->last_url, "%s", url);
     snprintf(f->last_body, sizeof f->last_body, "%s", body);
-    int s = f->statuses[f->calls++];
-    *retry_after_s = s == 429 ? 3 : -1;
-    return s;
-}
-
-static void fake_sleep(void *ctx, uint32_t ms)
-{
-    fake_net *f = ctx;
-    f->slept[f->sleeps++] = ms;
+    f->calls++;
+    if (f->status == 429) {
+        *retry_after_s = 3;
+    }
+    return f->status;
 }
 
 static void test_send(void)
 {
-    fake_net f = {.statuses = {0, 503, 429, 200}};
-    ohp_transport t = {fake_post, fake_sleep, &f};
-    CHECK(ohp_send(&t, "https://x/a", OHP_FAIL, 0, NULL, "temp_c=3") == 200);
-    CHECK(f.calls == 4 && f.sleeps == 3);
-    CHECK(f.slept[0] == 1000 && f.slept[1] == 2000 && f.slept[2] == 3000);
+    fake_net f = {.status = 200};
+    ohp_transport t = {fake_post, &f};
+    int retry_after = 99;
+    CHECK(ohp_send(&t, "https://x/a", OHP_FAIL, 0, NULL, "temp_c=3", &retry_after) == 200);
+    CHECK(f.calls == 1 && retry_after == -1);
     CHECK_STR(f.last_url, "https://x/a/fail");
     CHECK_STR(f.last_body, "temp_c=3");
 
-    fake_net g = {.statuses = {404, 200}};
-    t.ctx = &g;
-    CHECK(ohp_send(&t, "https://x/a", OHP_SUCCESS, 0, NULL, NULL) == 404);
-    CHECK(g.calls == 1 && g.sleeps == 0);
+    f.status = 429;
+    CHECK(ohp_send(&t, "https://x/a", OHP_SUCCESS, 0, NULL, NULL, &retry_after) == 429);
+    CHECK(f.calls == 2 && retry_after == 3);
+    CHECK_STR(f.last_body, "");
 
-    fake_net h = {.statuses = {0, 0, 0, 0, 0, 200}};
-    t.ctx = &h;
-    CHECK(ohp_send(&t, "https://x/a", OHP_SUCCESS, 0, NULL, NULL) == 0);
-    CHECK(h.calls == OHP_MAX_ATTEMPTS && h.sleeps == OHP_MAX_ATTEMPTS - 1);
+    CHECK(ohp_send(&t, "nonsense", OHP_SUCCESS, 0, NULL, NULL, &retry_after) == 400);
+    CHECK(f.calls == 2);
+}
 
-    CHECK(ohp_send(&t, "nonsense", OHP_SUCCESS, 0, NULL, NULL) == 400);
+static void test_outbox_retries_until_delivered(void)
+{
+    outbox_slot s = {0};
+    CHECK(!outbox_due(&s, 0));
+    outbox_put(&s, OHP_FAIL, "leak", 100);
+    CHECK(outbox_due(&s, 100) && !s.delivered);
+
+    // Backoff 1, 2, 4, 8, 16, 32 s, then at most one minute, and no giving up.
+    const uint32_t delays[] = {1, 2, 4, 8, 16, 32, 60, 60, 60};
+    uint32_t now = 100;
+    for (size_t i = 0; i < sizeof delays / sizeof delays[0]; i++) {
+        outbox_slot sent = s;
+        outbox_result(&s, &sent, i % 2 ? 503 : 0, -1, 3600, now);
+        CHECK(!outbox_due(&s, now + delays[i] - 1));
+        now += delays[i];
+        CHECK(outbox_due(&s, now));
+    }
+    outbox_slot sent = s;
+    outbox_result(&s, &sent, 200, -1, 3600, now);
+    CHECK(s.delivered && !s.pending && !outbox_due(&s, now + 1000));
+
+    // Never slower than the heartbeat period, unless the server asks.
+    outbox_put(&s, OHP_SUCCESS, "ok", now);
+    for (int i = 0; i < 6; i++) {
+        sent = s;
+        outbox_result(&s, &sent, 0, -1, 10, now);
+    }
+    CHECK(!outbox_due(&s, now + 9) && outbox_due(&s, now + 10));
+    sent = s;
+    outbox_result(&s, &sent, 429, 30, 10, now);
+    CHECK(!outbox_due(&s, now + 29) && outbox_due(&s, now + 30));
+
+    // Other 4xx responses: retrying cannot help.
+    outbox_slot refused = {0};
+    outbox_put(&refused, OHP_SUCCESS, "ok", 5);
+    sent = refused;
+    outbox_result(&refused, &sent, 404, -1, 60, 5);
+    CHECK(!refused.pending && !refused.delivered);
+}
+
+static void test_outbox_newer_signals(void)
+{
+    // A refresh of the same state keeps the backoff; a change is sent at once.
+    outbox_slot s = {0};
+    outbox_put(&s, OHP_SUCCESS, "one", 0);
+    for (int i = 0; i < 4; i++) {
+        outbox_slot sent = s;
+        outbox_result(&s, &sent, 0, -1, 60, 0);
+    }
+    outbox_put(&s, OHP_SUCCESS, "two", 5);
+    CHECK_STR(s.body, "two");
+    CHECK(!outbox_due(&s, 7) && outbox_due(&s, 8));
+    outbox_put(&s, OHP_FAIL, "three", 6);
+    CHECK(outbox_due(&s, 6));
+
+    // The outcome of an attempt does not touch a signal queued meanwhile.
+    outbox_slot sent = s;
+    outbox_put(&s, OHP_SUCCESS, "four", 7);
+    outbox_result(&s, &sent, 0, -1, 60, 8);
+    CHECK(outbox_due(&s, 8));
+    outbox_result(&s, &sent, 200, -1, 60, 8);
+    CHECK(outbox_due(&s, 8) && s.delivered);
+    CHECK_STR(s.body, "four");
+
+    // The seconds counter may wrap around.
+    outbox_slot w = {0};
+    outbox_put(&w, OHP_SUCCESS, "x", UINT32_MAX);
+    sent = w;
+    outbox_result(&w, &sent, 0, -1, 60, UINT32_MAX);
+    CHECK(!outbox_due(&w, UINT32_MAX) && outbox_due(&w, 0));
 }
 
 static void scratchpad(uint8_t sp[9], uint16_t raw, uint8_t conf)
@@ -540,6 +603,8 @@ int main(void)
     test_ds18b20();
     test_form();
     test_send();
+    test_outbox_retries_until_delivered();
+    test_outbox_newer_signals();
     test_build_url();
     test_uuid();
     test_retry();

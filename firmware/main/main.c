@@ -8,6 +8,7 @@
 #include "app.h"
 #include "canary/ds18b20.h"
 #include "canary/ohp.h"
+#include "canary/outbox.h"
 #include "driver/gpio.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
@@ -28,15 +29,7 @@ static const char *TAG = "canary";
 
 app_state app;
 
-// Latest pending signal of each probe. A newer signal replaces an older one
-// that could not be sent yet: after an outage only the current state matters.
-typedef struct {
-    bool pending;
-    ohp_signal sig;
-    char body[PROBE_BODY_MAX + 96];
-} outbox_slot;
-
-static outbox_slot outbox[CANARY_MAX_PROBES];
+static outbox_slot outbox[CANARY_MAX_PROBES]; // protected by app.lock
 static TaskHandle_t sender;
 
 bool app_setup_open(void)
@@ -126,12 +119,6 @@ static int http_post(void *ctx, const char *url, const char *body, int *retry_af
     return status;
 }
 
-static void http_sleep(void *ctx, uint32_t ms)
-{
-    (void)ctx;
-    vTaskDelay(pdMS_TO_TICKS(ms));
-}
-
 static void sender_task(void *arg)
 {
     (void)arg;
@@ -139,7 +126,7 @@ static void sender_task(void *arg)
     xSemaphoreTake(app.lock, portMAX_DELAY);
     strlcpy(host, app.cfg.name, sizeof host);
     xSemaphoreGive(app.lock);
-    ohp_transport t = {.post = http_post, .sleep_ms = http_sleep, .ctx = host};
+    ohp_transport t = {.post = http_post, .ctx = host};
 
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
@@ -147,29 +134,28 @@ static void sender_task(void *arg)
             if (!net_wait(0)) {
                 break;
             }
-            outbox_slot slot;
+            outbox_slot sent;
             char url[PROBE_URL_MAX];
             xSemaphoreTake(app.lock, portMAX_DELAY);
-            slot = outbox[i];
-            outbox[i].pending = false;
+            sent = outbox[i];
             strlcpy(url, app.cfg.probes[i].url, sizeof url);
+            uint32_t interval = app.cfg.probes[i].interval_s;
             xSemaphoreGive(app.lock);
-            if (!slot.pending) {
+            if (!outbox_due(&sent, (uint32_t)uptime_s())) {
                 continue;
             }
 
-            int status = ohp_send(&t, url, slot.sig, 0, NULL, slot.body);
+            int retry_after;
+            int status = ohp_send(&t, url, sent.sig, 0, NULL, sent.body, &retry_after);
             char red[96];
             ohp_redact(red, sizeof red, url);
-            ESP_LOGI(TAG, "probe%d %s %s -> %d (%s)", i + 1, slot.sig == OHP_FAIL ? "fail" : "success", red, status,
-                     slot.body);
+            ESP_LOGI(TAG, "probe%d %s %s -> %d (%s)", i + 1, sent.sig == OHP_FAIL ? "fail" : "success", red, status,
+                     sent.body);
 
             xSemaphoreTake(app.lock, portMAX_DELAY);
             app.probes[i].last_status = status;
             app.probes[i].last_sent_s = uptime_s();
-            if (ohp_classify(status) == OHP_RETRY && !outbox[i].pending) {
-                outbox[i] = slot; // still unsent: try again with the next round
-            }
+            outbox_result(&outbox[i], &sent, status, retry_after, interval, (uint32_t)uptime_s());
             xSemaphoreGive(app.lock);
         }
     }
@@ -246,18 +232,17 @@ static void sample_task(void *arg)
             if (act.send) {
                 app.probes[i].started = true;
                 app.probes[i].reported_ok = act.sig == OHP_SUCCESS;
-                outbox_slot *s = &outbox[i];
-                s->pending = true;
-                s->sig = act.sig;
-                int n = snprintf(s->body, sizeof s->body, "%s uptime_s=%lu", act.body, (unsigned long)now);
+                char body[OUTBOX_BODY_MAX];
+                int n = snprintf(body, sizeof body, "%s uptime_s=%lu", act.body, (unsigned long)now);
                 int rssi = net_rssi();
-                if (rssi && n > 0 && (size_t)n < sizeof s->body) {
-                    n += snprintf(s->body + n, sizeof s->body - (size_t)n, " rssi=%d", rssi);
+                if (rssi && n > 0 && (size_t)n < sizeof body) {
+                    n += snprintf(body + n, sizeof body - (size_t)n, " rssi=%d", rssi);
                 }
-                if (first[i] && n > 0 && (size_t)n < sizeof s->body) {
-                    snprintf(s->body + n, sizeof s->body - (size_t)n, " boot=%s", app.reset_reason);
+                if (first[i] && n > 0 && (size_t)n < sizeof body) {
+                    snprintf(body + n, sizeof body - (size_t)n, " boot=%s", app.reset_reason);
                 }
                 first[i] = false;
+                outbox_put(&outbox[i], act.sig, body, now);
             }
             xSemaphoreGive(app.lock);
             if (act.send) {
@@ -317,7 +302,7 @@ void app_main(void)
 #endif
 
     xTaskCreate(sender_task, "sender", 8192, NULL, 4, &sender);
-    xTaskCreate(sample_task, "sample", 4096, NULL, 5, NULL);
+    xTaskCreate(sample_task, "sample", 5120, NULL, 5, NULL);
 
     if (!net_has_credentials()) {
         ESP_LOGI(TAG, "no Wi-Fi yet: set it up from https://andreaacanfora.github.io/canary/");

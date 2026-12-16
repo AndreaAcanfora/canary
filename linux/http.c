@@ -8,7 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
 
 #include "canary/ohp.h"
 
@@ -140,14 +139,7 @@ static int post(void *ctx, const char *url, const char *body, int *retry_after_s
     return (int)status;
 }
 
-static void sleep_ms(void *ctx, uint32_t ms)
-{
-    (void)ctx;
-    struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
-}
-
 ohp_transport http_transport(http_options *opt)
 {
-    return (ohp_transport){.post = post, .sleep_ms = sleep_ms, .ctx = opt};
+    return (ohp_transport){.post = post, .ctx = opt};
 }

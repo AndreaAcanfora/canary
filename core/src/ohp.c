@@ -117,20 +117,12 @@ void ohp_redact(char *out, size_t n, const char *url)
 }
 
 int ohp_send(const ohp_transport *t, const char *check, ohp_signal sig, int code, const char *rid,
-             const char *body)
+             const char *body, int *retry_after_s)
 {
     char url[320];
+    *retry_after_s = -1;
     if (ohp_build_url(url, sizeof url, check, sig, code, rid) != 0) {
         return 400;
     }
-    int status = 0;
-    for (int attempt = 1; attempt <= OHP_MAX_ATTEMPTS; attempt++) {
-        int retry_after = -1;
-        status = t->post(t->ctx, url, body ? body : "", &retry_after);
-        if (ohp_classify(status) != OHP_RETRY || attempt == OHP_MAX_ATTEMPTS) {
-            break;
-        }
-        t->sleep_ms(t->ctx, ohp_retry_delay_ms(attempt, status, retry_after));
-    }
-    return status;
+    return t->post(t->ctx, url, body ? body : "", retry_after_s);
 }

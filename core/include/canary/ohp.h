@@ -11,7 +11,6 @@ extern "C" {
 #endif
 
 #define OHP_VERSION "0.2"
-#define OHP_MAX_ATTEMPTS 5
 #define OHP_TIMEOUT_MS 10000
 
 typedef enum {
@@ -53,14 +52,13 @@ void ohp_redact(char *out, size_t n, const char *url);
 // *retry_after_s, or -1 when absent.
 typedef struct {
     int (*post)(void *ctx, const char *url, const char *body, int *retry_after_s);
-    void (*sleep_ms)(void *ctx, uint32_t ms);
     void *ctx;
 } ohp_transport;
 
-// Sends a signal, retrying as section 7.1 of the specification requires.
-// Returns the last HTTP status (0 when the server was never reached).
+// Makes one attempt to send a signal and returns the HTTP status, 0 when the
+// server was not reached. outbox.h decides whether and when to try again.
 int ohp_send(const ohp_transport *t, const char *check, ohp_signal sig, int code, const char *rid,
-             const char *body);
+             const char *body, int *retry_after_s);
 
 #ifdef __cplusplus
 }
