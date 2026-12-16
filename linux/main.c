@@ -144,9 +144,17 @@ int main(int argc, char **argv)
     }
     canary_config cfg;
     canary_config_defaults(&cfg);
+    cfg.name[0] = '\0'; // tells whether the file sets a name
     char err[128];
     int bad = canary_config_parse(&cfg, text, err, sizeof err);
     free(text);
+    http_options http = {.verbose = verbose};
+    if (cfg.name[0]) {
+        snprintf(http.host, sizeof http.host, "%s", cfg.name);
+    } else {
+        gethostname(http.host, sizeof http.host - 1);
+        strcpy(cfg.name, "canary"); // the default, which is always valid
+    }
     if (bad || !canary_config_validate(&cfg, err, sizeof err)) {
         fprintf(stderr, "canary: %s: %s\n", path, err);
         return 1;
@@ -168,8 +176,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    http_options http = {.verbose = verbose};
-    gethostname(http.host, sizeof http.host - 1);
     ohp_transport t = http_transport(&http);
 
     signal(SIGINT, on_signal);

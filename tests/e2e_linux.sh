@@ -55,7 +55,7 @@ slug, signal, body = sys.argv[1:]
 for c in json.load(sys.stdin):
     if c["slug"] == slug and c["events"]:
         e = c["events"][-1]
-        sys.exit(0 if e["signal"] == signal and body in e.get("body", "") and e.get("host") else 1)
+        sys.exit(0 if e["signal"] == signal and body in e.get("body", "") and e.get("host") == "e2e" else 1)
 sys.exit(1)' "$@"; then
       echo "ok: $*"
       return 0

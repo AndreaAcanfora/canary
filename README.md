@@ -73,7 +73,7 @@ The setup page writes these keys; the Linux port reads them from a file.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `name` | `canary` | device name, mDNS host name (`name.local`) and `OHP-Host` header |
+| `name` | `canary` | device name, mDNS host name (`name.local`) and `OHP-Host` header. On Linux it only sets the header and defaults to the machine's host name |
 | `led` | `on` | status LED |
 | `led.pin` | board default | GPIO of the status LED |
 | `probeN.type` | `none` | `alive`, `temp` or `contact` (N = 1…4) |
