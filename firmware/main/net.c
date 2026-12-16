@@ -151,8 +151,10 @@ bool net_connect_wifi(const char *ssid, const char *password, uint32_t timeout_m
 #else
     wifi_config_t old, c = {0};
     esp_wifi_get_config(WIFI_IF_STA, &old);
-    strlcpy((char *)c.sta.ssid, ssid, sizeof c.sta.ssid);
-    strlcpy((char *)c.sta.password, password, sizeof c.sta.password);
+    // These fields need no terminating NUL: a 32-character SSID and a PSK of
+    // 64 hex digits fill them completely.
+    memcpy(c.sta.ssid, ssid, strnlen(ssid, sizeof c.sta.ssid));
+    memcpy(c.sta.password, password, strnlen(password, sizeof c.sta.password));
     c.sta.threshold.authmode = password[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
 
     provisioning = true;
